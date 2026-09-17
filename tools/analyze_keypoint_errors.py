@@ -272,10 +272,10 @@ def main():
                 with torch.no_grad():
                     gt_l = project_3d_to_2d_batch(
                         res["gt_k3d"][g].unsqueeze(0).float(),
-                        res["PL"].unsqueeze(0).float()).squeeze(0)
+                        res["PL"].float()).squeeze(0)
                     gt_r = project_3d_to_2d_batch(
                         res["gt_k3d"][g].unsqueeze(0).float(),
-                        res["PR"].unsqueeze(0).float()).squeeze(0)
+                        res["PR"].float()).squeeze(0)
                 pred_l = res["k2d_l"][p].float()
                 pred_r = res["k2d_r"][p].float()
                 pred_3d = res["k3d"][p].float()
