@@ -1,0 +1,5 @@
+Method,Rot Error (deg) Mean,Rot Error (deg) Median,Trans Error (cm) Mean,Trans Error (cm) Median,Size Error (%) Mean,Size Error (%) Median,AP50 (%),AP75 (%),ADD AUC (%),Reproj Error (px) Mean,Reproj Error (px) Median,Backbone (ms),Solver (ms),Total Latency (ms),FPS
+Baseline_16ep,85.68,83.79,6.31,1.64,22.87,10.39,65.37,34.28,34.95,4222.4,30.79,436.2,17.15,453.4,2.2
+Ours_GeoOnly (Unweighted SVD),76.85,42.54,4.29,1.47,18.34,8.98,70.49,37.81,40.66,35.97,19.29,436.2,3.21,439.4,2.3
+Ours_IsoWeight (Scalar Weighted SVD),76.84,40.57,4.28,1.46,18.34,8.98,71.2,36.93,40.77,35.99,18.85,436.2,0.02,436.2,2.3
+Ours_Full (Anisotropic Mahalanobis SVD + GN),76.65,41.13,4.28,1.47,18.34,8.98,71.2,38.69,40.81,35.95,18.85,436.2,33.57,469.8,2.1

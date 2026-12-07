@@ -129,7 +129,7 @@ def get_rotation_axis(kps):
     return R
 
 
-def procrustes_alignment(pts1, pts2, weight=None):
+def procrustes_alignment(pts1, pts2, weight=None, legacy_weight_fallback=False):
     """
     Procrustes alignment for a single pair of point sets with optional weights.
     Args:
@@ -142,13 +142,19 @@ def procrustes_alignment(pts1, pts2, weight=None):
     """
     assert pts1.shape == pts2.shape and pts1.dim() == 2 and pts1.size(1) == 3
 
-    # avoid SVD issues with all-zero confidence
-    if weight is not None:
+    # Keep the historical behaviour available for a reproducible ablation.
+    if legacy_weight_fallback and weight is not None:
         weight = None if torch.sum(weight) < 5 else weight
     if weight is None:
         weight = torch.ones(
             pts1.shape[0], device=pts1.device, dtype=pts1.dtype)
-    weight = weight.view(-1, 1)
+    weight = torch.as_tensor(weight, device=pts1.device, dtype=pts1.dtype).view(-1, 1)
+    if not torch.isfinite(weight).all() or (weight < 0).any():
+        raise ValueError('Alignment weights must be finite and nonnegative')
+    if (weight > 0).sum() < 3:
+        raise ValueError('Alignment needs at least three valid points')
+    # Normalize so a common multiplier never changes validity or the result.
+    weight = weight / weight.max()
 
     # compute weighted centroids
     W = weight.sum()
@@ -158,6 +164,11 @@ def procrustes_alignment(pts1, pts2, weight=None):
     # center the points
     p1 = pts1 - c1
     p2 = pts2 - c2
+    if not legacy_weight_fallback:
+        valid = weight[:, 0] > 0
+        if (torch.linalg.matrix_rank(p1[valid]) < 2
+                or torch.linalg.matrix_rank(p2[valid]) < 2):
+            raise ValueError('Alignment points are collinear or degenerate')
 
     # weighted covariance
     H = p1.T @ (weight * p2)
@@ -201,24 +212,22 @@ def rotate_around_z(R, angle_rad):
     return R @ Rz
 
 
-def adjust_pose_z_axis_vertical(R_pose, t, K):
+def _most_vertical_axis(R_pose, t, K, rotate, axis_column):
+    """Pick the rotation whose object axis projects most vertically."""
     best_R_new = R_pose
     min_diff = float('inf')
 
-    def project_to_image_plane(vec_cam, K):
-        vec_cam = vec_cam / vec_cam[2]  # normalize by depth
+    def project_to_image_plane(vec_cam):
+        vec_cam = vec_cam / vec_cam[2]
         proj = K @ vec_cam
-        return proj[:2]  # return (x, y)
+        return proj[:2]
 
     for deg in torch.linspace(0, 360, 360):
         angle_rad = torch.deg2rad(deg)
-        R_new = rotate_around_x(R_pose, angle_rad)
-        vec = R_new[:, 2]  # z-axis
-        abs_vec = t.clone()
-        abs_vec2 = abs_vec + vec * 0.1
-
-        proj = project_to_image_plane(abs_vec, K)
-        proj2 = project_to_image_plane(abs_vec2, K)
+        R_new = rotate(R_pose, angle_rad)
+        vec = R_new[:, axis_column]
+        proj = project_to_image_plane(t)
+        proj2 = project_to_image_plane(t + vec * 0.1)
         diff = torch.abs(proj[0] - proj2[0])
 
         if diff < min_diff:
@@ -230,6 +239,18 @@ def adjust_pose_z_axis_vertical(R_pose, t, K):
         print("No rotation found that satisfies condition.")
 
     return best_R_new
+
+
+def adjust_pose_z_axis_vertical(R_pose, t, K):
+    # Paper rotational objects: symmetry axis is local Z. Search a roll
+    # around local X, which is the paper's original procedure.
+    return _most_vertical_axis(R_pose, t, K, rotate_around_x, 2)
+
+
+def adjust_pose_y_axis_vertical(R_pose, t, K):
+    # FAT cylinders: symmetry axis is local Y. Search around local Z so the
+    # procedure matches the paper with the axes swapped.
+    return _most_vertical_axis(R_pose, t, K, rotate_around_z, 1)
 
 
 class Box:
@@ -337,6 +358,14 @@ class Box:
             # make z point upward (in case z is parallel to the camera plane)
             if R[1, 2] > 0:
                 R = rotate_around_x(R, pi_tensor)
+        elif stype == 'rotational_symm_y':  # make y-axis always vertical
+            R = adjust_pose_y_axis_vertical(
+                R, t, intrinsics[:3, :3])
+            # Same two flips as the paper, applied to the Y symmetry axis.
+            if R[2, 1] > 0:
+                R = rotate_around_z(R, pi_tensor)
+            if R[1, 1] > 0:
+                R = rotate_around_z(R, pi_tensor)
         elif stype == 'two_fold_symm':
             # make y-axis always point toward right
             if R[0, 1] < 0:
@@ -403,7 +432,9 @@ class Box:
         return kpts3d
 
     @classmethod
-    def from_keypoints(cls, kps, conf=None, flip_pairs=[], symmetric_type="n"):
+    def from_keypoints(cls, kps, conf=None, flip_pairs=[],
+                       symmetric_type="n", uncertainty_weight=None,
+                       legacy_weight_fallback=False):
         """
         Create a Box object from keypoints.
         kps: (num_k, 3) tensor of keypoints in 3D
@@ -417,13 +448,41 @@ class Box:
         # convert numpy inputs to torch tensors
         if not torch.is_tensor(kps):
             kps = to_tensor(kps, dtype=torch.float32)
+        kps = kps.to(torch.float64)
+        if not torch.isfinite(kps).all():
+            raise ValueError('Cannot fit nonfinite 3D keypoints')
         if conf is not None:
             if not torch.is_tensor(conf):
                 conf = to_tensor(conf, dtype=torch.float32)
             # use 0.5 as threshold
             conf = (conf > 0.5).float()
+        if uncertainty_weight is not None:
+            weight = torch.as_tensor(
+                uncertainty_weight, dtype=kps.dtype, device=kps.device)
+            weight = torch.nan_to_num(
+                weight.reshape(-1), nan=0.0, posinf=0.0).clamp_min(0)
+            if conf is not None:
+                weight = weight * conf.reshape(-1)
+            minimum = 5 if legacy_weight_fallback else 3
+            if (weight > 0).sum() >= minimum and weight.sum() > 0:
+                conf = weight * (weight.numel() / weight.sum())
 
         size = decode_kpts_to_box(kps, conf)
+        if not legacy_weight_fallback and any(float(s) <= 1e-8 for s in size):
+            # Some four-corner subsets contain no complete edge along an axis.
+            # Recover size from the affine cuboid basis only when all three
+            # axes are observable; never reintroduce masked corners.
+            if kps.shape[0] != 8:
+                raise ValueError('Valid corners do not determine box size')
+            signs = get_canonical_box([2., 2., 2.]).to(kps)
+            active = torch.ones(8, dtype=torch.bool, device=kps.device) \
+                if conf is None else conf.reshape(-1) > 0
+            design = torch.cat([signs[active], torch.ones(
+                int(active.sum()), 1, device=kps.device, dtype=kps.dtype)], dim=1)
+            if torch.linalg.matrix_rank(design) < 4:
+                raise ValueError('Valid corners do not determine all size axes')
+            basis = torch.linalg.lstsq(design, kps[active]).solution[:3]
+            size = (2 * torch.linalg.vector_norm(basis, dim=1)).tolist()
         R = torch.eye(3, dtype=kps.dtype)
         t = torch.zeros(3, dtype=kps.dtype)
 
@@ -431,7 +490,9 @@ class Box:
         canonical_kpts = canonical_box.get_keypoints(kps.shape[0])
         canonical_kpts = canonical_kpts.to(kps.device, dtype=kps.dtype)
 
-        R, t = procrustes_alignment(canonical_kpts, kps, conf)
+        R, t = procrustes_alignment(
+            canonical_kpts, kps, conf,
+            legacy_weight_fallback=legacy_weight_fallback)
         box = cls(size, R, t)
         box.update_flip_pairs(flip_pairs)
         box.update_symmetric_type(symmetric_type)

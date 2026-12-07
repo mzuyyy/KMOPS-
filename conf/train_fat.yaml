@@ -1,0 +1,95 @@
+defaults:
+  - _self_
+  - model: kmops
+  - hydra: default.yaml
+
+run_name: ???
+project_name: kmops_fat
+wandb_online: false
+ckpt_path: ""
+pretrained_model: ""
+pretrained_allow_class_head_mismatch: true
+backbone_pretrained: true  # ImageNet ResNet, as in the KMOPS paper.
+num_k: 8
+aux_loss: true
+uncertainty:
+  enabled: false
+  loss_coef: 0.1
+  learning_rate: 1e-4
+  use_for_fitting: false
+use_aniso_diff_reg: false
+aniso_diff_reg:
+  enabled: false
+  lambda_nll: 0.1
+  lambda_pose: 1.0
+  lambda_iso: 1.0
+  gn_iterations: 2
+  lm_damping: 1e-3
+  svd_jitter: 1e-5
+  cov_epsilon: 1e-4
+  min_disparity: 1.0
+  apply_to_aux: false
+gpu: 0
+batch_size: 2
+num_workers: 2
+num_epochs: 24
+learning_rate: 1e-4
+backbone_learning_rate: 1e-5
+weight_decay: 1e-4
+scheduler:
+  milestones: [9]
+  gamma: 0.1
+trainer:
+  progress_interval_seconds: 30
+  enable_progress_bar: false
+  precision: 16-mixed
+  max_time: null
+  epoch_budget_hours: null
+  # Microbatch 2 x 8 accumulation. Lightning averages the microbatch gradients,
+  # matching the paper's batch of 16 on a 16 GB T4.
+  accumulate_grad_batches: 8
+  limit_train_batches: 1.0
+  limit_val_batches: 1.0
+  num_sanity_val_steps: 1
+
+o2o_coef_class: 2.0
+o2o_coef_kpts: 8.0
+o2o_coef_oks: 4.0
+o2o_coef_conf: 1.0
+ce_loss_coef: 1.0
+kpts_loss_coef: 8.0
+oks_loss_coef: 4.0
+conf_loss_coef: 1.0
+
+dataset:
+  train_pkl: data/fat_train.pkl
+  val_pkl: data/fat_val.pkl
+  names:
+    0: 002_master_chef_can_16k
+    1: 003_cracker_box_16k
+    2: 004_sugar_box_16k
+    3: 005_tomato_soup_can_16k
+    4: 006_mustard_bottle_16k
+    5: 007_tuna_fish_can_16k
+    6: 008_pudding_box_16k
+    7: 009_gelatin_box_16k
+    8: 010_potted_meat_can_16k
+    9: 011_banana_16k
+    10: 019_pitcher_base_16k
+    11: 021_bleach_cleanser_16k
+    12: 024_bowl_16k
+    13: 025_mug_16k
+    14: 035_power_drill_16k
+    15: 036_wood_block_16k
+    16: 037_scissors_16k
+    17: 040_large_marker_16k
+    18: 051_large_clamp_16k
+    19: 052_extra_large_clamp_16k
+    20: 061_foam_brick_16k
+
+augments:
+  flip: 0.5
+  random_size_crop: [0.6, 1]
+  scale_jitter: [0.6, 1.1]
+  # [w, h]. Scale keeps the 960x540 FAT aspect, so this is 640x360 on the image.
+  resize: [640, 640]

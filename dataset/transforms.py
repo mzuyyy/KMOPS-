@@ -65,8 +65,8 @@ class RandomSizeCrop(object):
 
     def __call__(self, image, target):
         _, orig_height, orig_width = F.get_dimensions(image["left"])
-        min_width = min(orig_width, self.max_ratio * orig_width)
-        min_height = min(orig_height, self.max_ratio * orig_height)
+        min_width = min(orig_width, round(self.max_ratio * orig_width))
+        min_height = min(orig_height, round(self.max_ratio * orig_height))
 
         if self.min_ratio * orig_width > min_width \
                 or self.min_ratio * orig_height > min_height:
@@ -174,11 +174,11 @@ class Collect(object):
             size_list.append(size)
             R_list.append(R)
             t_list.append(t)
-        target["kpts_3d"] = torch.stack(target["kpts_3d"], dim=0)
-        target["kpts_canonical"] = torch.stack(target["kpts_canonical"], dim=0)
-        target["size"] = torch.stack(size_list, dim=0)
-        target["R"] = torch.stack(R_list, dim=0)
-        target["t"] = torch.stack(t_list, dim=0)
+        target["kpts_3d"] = torch.stack(target["kpts_3d"], dim=0) if size_list else torch.empty(0, self.num_k, 3, dtype=torch.float64)
+        target["kpts_canonical"] = torch.stack(target["kpts_canonical"], dim=0) if size_list else torch.empty(0, self.num_k, 3, dtype=torch.float64)
+        target["size"] = torch.stack(size_list, dim=0) if size_list else torch.empty(0, 3, dtype=torch.float64)
+        target["R"] = torch.stack(R_list, dim=0) if size_list else torch.empty(0, 3, 3, dtype=torch.float64)
+        target["t"] = torch.stack(t_list, dim=0) if size_list else torch.empty(0, 3, dtype=torch.float64)
 
         kpts3d = target["kpts_3d"].clone()
         kpts2d_l = project_3d_to_2d_batch(kpts3d, proj_matrix_l)

@@ -1,23 +1,72 @@
 import os
 import gc
 import math
+import time
 import torch
 import hydra
 from omegaconf import DictConfig, OmegaConf
 from lightning.pytorch import LightningModule, Trainer, seed_everything
-from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
-from pytorch_lightning.loggers import WandbLogger
+from lightning.pytorch.callbacks import Callback, LearningRateMonitor
+from lightning.pytorch.loggers import WandbLogger
+from lightning.pytorch.plugins.precision import MixedPrecision
 
 from kmops import build_model, build_criterion
 from dataset import build_dataset
 from evaluators import build_validator
-from utils.util import kpts_to_boxes
+from utils.util import kpts_to_boxes, float32_tree
 from utils.vis import save_attention_loc, visualize_with_gt
+from utils.checkpoint import load_pretrained_model
+from utils.training_progress import TrainingProgress, VerifyResume, SessionTimer, LatestEpochCheckpoint
 
 # Faster, but less precise
 torch.set_float32_matmul_precision("high")
 # sets seeds for numpy, torch and python.random.
 seed_everything(42, workers=True)
+
+
+def trainer_precision_options(precision, device='cuda'):
+    if precision == '16-mixed':
+        # Lightning forbids an explicit precision together with a precision
+        # plugin. The plugin owns both autocast and the initial loss scale.
+        return {'plugins': [MixedPrecision('16-mixed', device,
+                            scaler=torch.amp.GradScaler(device, init_scale=128))]}
+    return {'precision': precision}
+
+
+class EpochTimeBudget(Callback):
+    """Stop between full epochs when another epoch would exceed a session.
+
+    Keep the hard Trainer timer as a backstop. Ending at epoch boundaries makes
+    checkpoint continuation and equal-budget ablations straightforward.
+    """
+    def __init__(self, hours):
+        self.seconds = float(hours) * 3600
+        self.session_budget = None
+        if os.environ.get('KMOPS_SESSION_DEADLINE_MONOTONIC'):
+            from utils.epoch_session_budget import EpochSessionBudget
+            self.session_budget = EpochSessionBudget(
+                os.environ['KMOPS_SESSION_DEADLINE_MONOTONIC'],
+                os.environ['KMOPS_EPOCH_FORECAST_SECONDS'])
+
+    def on_train_start(self, trainer, pl_module):
+        self.started = time.monotonic()
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self.epoch_started = time.monotonic()
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        now = time.monotonic()
+        duration = now - self.epoch_started
+        if self.session_budget:
+            # This hook runs after validation: forecast the entire epoch,
+            # retain the slowest observation, and leave time to publish output.
+            self.session_budget.observe(duration)
+            stop = not self.session_budget.can_start(now)
+        else:
+            stop = now - self.started + 1.2 * duration >= self.seconds
+        if stop:
+            trainer.should_stop = True
+            print('Session budget: saving after a full epoch for continuation.', flush=True)
 
 
 class DETRModule(LightningModule):
@@ -48,13 +97,22 @@ class DETRModule(LightningModule):
 
     def configure_optimizers(self):
         def is_backbone(n): return 'backbone' in n
+        def is_uncertainty(n): return 'uncertainty_head' in n
 
         params = list(self.model.named_parameters())
-        optimizer = torch.optim.AdamW([
-            {'params': [p for n, p in params if not is_backbone(n)]},
+        groups = [
+            {'params': [p for n, p in params
+                        if not is_backbone(n) and not is_uncertainty(n)]},
             {'params': [p for n, p in params if is_backbone(n)],
              'lr': self.backbone_lr},
-        ], lr=self.lr, weight_decay=self.weight_decay)
+        ]
+        if self.cfg.get('uncertainty', {}).get('enabled', False):
+            groups.append({
+                'params': [p for n, p in params if is_uncertainty(n)],
+                'lr': self.cfg.uncertainty.get('learning_rate', self.lr)
+            })
+        optimizer = torch.optim.AdamW(
+            groups, lr=self.lr, weight_decay=self.weight_decay)
 
         scheduler = torch.optim.lr_scheduler.MultiStepLR(
             optimizer, self.lr_step, self.lr_factor)
@@ -64,8 +122,14 @@ class DETRModule(LightningModule):
     def forward(self, batch, batch_idx):
         samples, targets = batch
 
+        if hasattr(self.criterion, 'set_epoch'):
+            self.criterion.set_epoch(self.current_epoch)
+
         outputs = self.model(samples)
-        loss_dict = self.criterion(outputs, targets)
+        # Keep assignment logs and uncertainty exponentials in FP32 under AMP.
+        outputs = float32_tree(outputs)
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            loss_dict = self.criterion(outputs, targets)
 
         loss_value = loss_dict["total_loss"].detach()
 
@@ -82,6 +146,10 @@ class DETRModule(LightningModule):
         log = {}
         for key, value in loss_dict.items():
             log[f"train/{key}"] = value.detach()
+
+        if getattr(self.criterion, 'use_aniso_diff_reg', False):
+            from utils.aniso_diff_reg import get_warmup_beta
+            log["train/warmup_beta"] = torch.tensor(get_warmup_beta(self.current_epoch), device=self.device)
 
         self.log_dict(
             log,
@@ -144,14 +212,14 @@ class DETRModule(LightningModule):
             gt_kpts_r = outputs['gt_kpts_r'][i]
             gt_labels = outputs['gt_label'][i]
             conf = outputs['conf'][i]
+            sigma = outputs.get('sigma', [None] * len(outputs['score']))[i]
 
             PL = targets['proj_matrix_l'][i].to(torch.float32).cpu()
             PR = targets['proj_matrix_r'][i].to(torch.float32).cpu()
             baseline = targets['baseline'][i].to(torch.float32).cpu()
 
             # get predicted pose
-            k3d = self.model.reprojection(PL, PR, baseline, kpts_l, kpts_r)
-            preds = self.model.posefitting(k3d, conf)
+            preds = self.model.fit_predictions(PL, PR, baseline, kpts_l, kpts_r, conf, sigma)
 
             gt_k3d = targets['kpts_3d'][i].cpu()
             gts = self.model.posefitting(gt_k3d)
@@ -283,6 +351,9 @@ class DETRModule(LightningModule):
 
 @hydra.main(config_path="conf", config_name="", version_base="1.3")
 def run(cfg: DictConfig):
+    if cfg.get('cuboid_fitting', {}).get('solver') == 'spiw':
+        raise ValueError('SPIW is inference-only until the Phase-3 experiment gate passes; '
+                         'train with the original configuration and evaluate SPIW separately')
     # instead of print(cfg)
     print(OmegaConf.to_yaml(cfg, resolve=True, sort_keys=False))
 
@@ -302,7 +373,7 @@ def run(cfg: DictConfig):
     val_loader = build_dataset(cfg, "val")
 
     lr_monitor = LearningRateMonitor(logging_interval='epoch')
-    ckpt_cb = ModelCheckpoint(
+    ckpt_cb = LatestEpochCheckpoint(
         dirpath=os.path.join(run_root, "weight"),
         filename="best",
         monitor='metric_pose/10°2cm',
@@ -311,18 +382,46 @@ def run(cfg: DictConfig):
         save_last=True)
     callbacks = [lr_monitor, ckpt_cb]
 
+    trainer_options = cfg.get('trainer', {})
+    if trainer_options.get('max_time') is not None:
+        callbacks.append(SessionTimer(duration=trainer_options.max_time))
+    if trainer_options.get('resume_expected_step') is not None:
+        callbacks.append(VerifyResume(trainer_options.resume_expected_step,
+                                      trainer_options.resume_expected_epoch,
+                                      run_root))
+    progress_interval = trainer_options.get('progress_interval_seconds', 0)
+    if progress_interval > 0:
+        callbacks.append(TrainingProgress(run_root, progress_interval))
+    epoch_budget = trainer_options.get('epoch_budget_hours')
+    if epoch_budget is not None:
+        callbacks.insert(1, EpochTimeBudget(epoch_budget))
+    precision = trainer_options.get('precision', 32)
     trainer = Trainer(accelerator='gpu',
                       devices=[cfg.gpu],
-                      precision=32,
+                      **trainer_precision_options(precision),
+                      benchmark=trainer_options.get('cudnn_benchmark', False),
                       max_epochs=cfg.num_epochs,
+                      max_time=None,  # SessionTimer resets the budget on resume.
                       gradient_clip_val=0.1,
                       deterministic=False,
-                      num_sanity_val_steps=1,
+                      num_sanity_val_steps=trainer_options.get('num_sanity_val_steps', 1),
                       logger=logger,
-                      limit_val_batches=0.1,  # only validate on 10% of val set
+                      enable_progress_bar=trainer_options.get('enable_progress_bar', True),
+                      limit_train_batches=trainer_options.get('limit_train_batches', 1.0),
+                      limit_val_batches=trainer_options.get('limit_val_batches', 0.1),
+                      accumulate_grad_batches=int(trainer_options.get('accumulate_grad_batches', 1)),
                       callbacks=callbacks)
 
     module = DETRModule(cfg)
+    pretrained_path = cfg.get('pretrained_model', '')
+    if pretrained_path:
+        if cfg.ckpt_path:
+            raise ValueError('Use either pretrained_model or ckpt_path')
+        load_pretrained_model(
+            module.model, pretrained_path,
+            allow_class_head_mismatch=cfg.get('pretrained_allow_class_head_mismatch', False),
+            uncertainty_enabled=cfg.get('uncertainty', {}).get('enabled', False),
+            expand_cuboid_keypoints=cfg.get('pretrained_expand_cuboid_keypoints', False))
 
     # Check that the checkpoint path exists before passing to Trainer
     if len(cfg.ckpt_path) > 0:

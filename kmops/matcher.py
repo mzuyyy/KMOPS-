@@ -32,7 +32,7 @@ class HungarianMatcher(nn.Module):
     """
 
     def __init__(self, coef_class, coef_kpts, coef_oks, coef_conf,
-                 num_keypoints):
+                 num_keypoints, keypoint_loss_reference_count=None):
         """Creates the matcher
 
         Params:
@@ -53,6 +53,10 @@ class HungarianMatcher(nn.Module):
             "all costs cant be 0"
 
         self.num_keypoints = num_keypoints
+        self.keypoint_scale = 1. if keypoint_loss_reference_count is None \
+            else float(keypoint_loss_reference_count) / num_keypoints
+        if not 0 < self.keypoint_scale < float('inf'):
+            raise ValueError('Keypoint loss reference count must be positive and finite')
 
         if num_keypoints == 17:
             sigmas = torch.tensor([
@@ -123,9 +127,11 @@ class HungarianMatcher(nn.Module):
         cost_disp = cost_disp.sum(dim=[-1, -2])
 
         cost_kpts = cost_kpts + cost_disp * 2
+        cost_kpts = cost_kpts * self.keypoint_scale
 
         cost_conf = torch.abs(out_kpts_conf[:, None] - tgt_kpts_vis[None, :])
         cost_conf = cost_conf.sum(dim=[-1, -2])
+        cost_conf = cost_conf * self.keypoint_scale
 
         # Final cost matrix
         C = self.coef_class * cost_class \

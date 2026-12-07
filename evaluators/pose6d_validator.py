@@ -5,8 +5,24 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 _SYMMETRIC_OBJECTS = [
-    'bottle', 'cup', 'ball', 'screwdriver', 'centrifuge_tube'
+    'bottle', 'cup', 'ball', 'screwdriver', 'centrifuge_tube',
+    'candle_holder', 'glass', 'little_bottle', 'wine_glass'
 ]
+
+# FAT models whose equal cuboid axes are X and Z, so the cylinder axis is Y.
+_Y_SYMMETRIC_OBJECTS = [
+    '002_master_chef_can_16k', '005_tomato_soup_can_16k',
+    '007_tuna_fish_can_16k', '024_bowl_16k', '040_large_marker_16k',
+]
+
+
+def symmetry_axis(class_name):
+    """Axis of continuous symmetry in the object frame, or None."""
+    if class_name in _SYMMETRIC_OBJECTS:
+        return np.array([1.0, 0.0, 0.0])
+    if class_name in _Y_SYMMETRIC_OBJECTS:
+        return np.array([0.0, 1.0, 0.0])
+    return None
 
 
 def get_3d_bbox_batch(sizes, shifts):
@@ -83,10 +99,14 @@ def compute_3d_iou_batch(sRT1, sRT2, size1, size2, class_id1, class_id2,
         pts1 = transform_batch(corners1.transpose(0, 2, 1), sRT1_i)
         pts2 = transform_batch(corners2.transpose(0, 2, 1), sRT2_i)
 
-        mn1 = pts1.min(axis=1)
-        mx1 = pts1.max(axis=1)
-        mn2 = pts2.min(axis=1)
-        mx2 = pts2.max(axis=1)
+        # ``pts`` is laid out as (batch, xyz, corners).  Reduce over the
+        # eight corners so that each box is represented by its xyz bounds.
+        # Reducing over axis 1 would instead mix the coordinate axes and
+        # leave one min/max value per corner, producing invalid volumes.
+        mn1 = pts1.min(axis=2)
+        mx1 = pts1.max(axis=2)
+        mn2 = pts2.min(axis=2)
+        mx2 = pts2.max(axis=2)
 
         overlap_min = np.maximum(mn1[:, None, :], mn2[None, :, :])
         overlap_max = np.minimum(mx1[:, None, :], mx2[None, :, :])
@@ -99,34 +119,41 @@ def compute_3d_iou_batch(sRT1, sRT2, size1, size2, class_id1, class_id2,
         union = vol1[:, None] + vol2[None, :] - inter
         return inter / union
 
-    def x_rotation_matrix(theta):
-        """Return 4x4 rotation matrix around the X axis."""
+    def axis_rotation_matrix(axis, theta):
+        """Return a 4x4 right-handed rotation around the object X or Y axis."""
         cos_t = math.cos(theta)
         sin_t = math.sin(theta)
+        if axis == 'x':
+            return np.array(
+                [
+                    [1.0,   0.0,    0.0,   0.0],
+                    [0.0, cos_t, -sin_t,   0.0],
+                    [0.0, sin_t,  cos_t,   0.0],
+                    [0.0,   0.0,    0.0,   1.0],
+                ],
+                dtype=np.float32,
+            )
         return np.array(
             [
-                [1.0,   0.0,    0.0,   0.0],
-                [0.0, cos_t, -sin_t,   0.0],
-                [0.0, sin_t,  cos_t,   0.0],
-                [0.0,   0.0,    0.0,   1.0],
+                [cos_t,  0.0, sin_t, 0.0],
+                [0.0,    1.0, 0.0,   0.0],
+                [-sin_t, 0.0, cos_t, 0.0],
+                [0.0,    0.0, 0.0,   1.0],
             ],
             dtype=np.float32,
         )
 
-    # sample n rotations around X and compute all IoUs
-    n = 20
-    thetas = np.linspace(0, 2 * math.pi, n, endpoint=False)
-    all_ious = []
-    for t in thetas:
-        R = x_rotation_matrix(t)
-        # rotate every M pose by R (broadcast matmul)
-        rotated_sRT1 = sRT1 @ R  # still shape (M,4,4)
-        iou_mat = asymmetric_3d_iou(rotated_sRT1, sRT2, size1, size2)
-        all_ious.append(iou_mat)
+    def max_iou_about(axis):
+        n = 20
+        thetas = np.linspace(0, 2 * math.pi, n, endpoint=False)
+        all_ious = []
+        for t in thetas:
+            rotated_sRT1 = sRT1 @ axis_rotation_matrix(axis, t)
+            all_ious.append(asymmetric_3d_iou(rotated_sRT1, sRT2, size1, size2))
+        return np.stack(all_ious, axis=0).max(axis=0)
 
-    # stack to (n, M, N) and take elementwise max → (M,N)
-    all_ious = np.stack(all_ious, axis=0)
-    symm_ious = all_ious.max(axis=0)
+    symm_ious_x = max_iou_about('x')
+    symm_ious_y = max_iou_about('y')
 
     # asymmetric IoU
     asym_ious = asymmetric_3d_iou(sRT1, sRT2, size1, size2)
@@ -138,9 +165,9 @@ def compute_3d_iou_batch(sRT1, sRT2, size1, size2, class_id1, class_id2,
             class_name1 = synset_names[class_id1[i]]
             class_name2 = synset_names[class_id2[j]]
 
-            if class_name2 in _SYMMETRIC_OBJECTS \
-                    and (class_name1 == class_name2):
-                ious[i, j] = symm_ious[i, j]
+            axis = symmetry_axis(class_name2)
+            if axis is not None and class_name1 == class_name2:
+                ious[i, j] = (symm_ious_x if axis[0] == 1.0 else symm_ious_y)[i, j]
             else:
                 ious[i, j] = asym_ious[i, j]
 
@@ -175,19 +202,17 @@ def compute_rt_error_batch(sRT1, sRT2, class_id, synset_names):
     diff = T1[:, None, :] - T2[None, :, :]       # (M,N,3)
     shifts = np.linalg.norm(diff, axis=2) * 100   # (M,N)
 
-    # --- angle around X-axis only ---
-    y = np.array([1.0, 0.0, 0.0])
-    # Project each R onto y
-    y1 = R1 @ y  # (M,3)
-    y2 = R2 @ y  # (N,3)
-    # Norms
-    n1 = np.linalg.norm(y1, axis=1)  # (M,)
-    n2 = np.linalg.norm(y2, axis=1)  # (N,)
-    # Dot products & broadcast to (M,N)
-    dots = np.einsum('md,nd->mn', y1, y2)
-    cos_theta = dots / (n1[:, None] * n2[None, :])
-    cos_theta = np.clip(cos_theta, -1.0, 1.0)
-    symm_angles = np.degrees(np.arccos(cos_theta))  # (M,N)
+    def axis_angles(axis):
+        y1 = R1 @ axis
+        y2 = R2 @ axis
+        n1 = np.linalg.norm(y1, axis=1)
+        n2 = np.linalg.norm(y2, axis=1)
+        dots = np.einsum('md,nd->mn', y1, y2)
+        cos_theta = np.clip(dots / (n1[:, None] * n2[None, :]), -1.0, 1.0)
+        return np.degrees(np.arccos(cos_theta))
+
+    symm_angles_x = axis_angles(np.array([1.0, 0.0, 0.0]))
+    symm_angles_y = axis_angles(np.array([0.0, 1.0, 0.0]))
 
     # --- Full rotation difference via trace formula ---
     R2_T = R2.transpose(0, 2, 1)         # (N,3,3)
@@ -203,8 +228,11 @@ def compute_rt_error_batch(sRT1, sRT2, class_id, synset_names):
         for j in range(num_g):
             cls_name = synset_names[class_id[j]]
 
-            if cls_name in _SYMMETRIC_OBJECTS:
-                angles[i, j] = symm_angles[i, j]
+            axis = symmetry_axis(cls_name)
+            if axis is not None and axis[0] == 1.0:
+                angles[i, j] = symm_angles_x[i, j]
+            elif axis is not None:
+                angles[i, j] = symm_angles_y[i, j]
             else:
                 angles[i, j] = asym_angles[i, j]
 
@@ -292,6 +320,10 @@ def compute_ap_acc(pred_matches, pred_scores, gt_matches):
     """Compute AP and accuracy given matches (>=0) and scores."""
     # sort the scores from high to low
     assert pred_matches.shape[0] == pred_scores.shape[0]
+    if len(gt_matches) == 0:
+        # Preserve the existing undefined AP for predictions in classes with
+        # no GT, without emitting a division-by-zero warning.
+        return (float('nan') if len(pred_scores) else 0.0), 0.0
     order = np.argsort(pred_scores)[::-1]
     m = pred_matches[order]
     tp = np.cumsum(m >= 0)

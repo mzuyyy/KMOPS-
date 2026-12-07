@@ -71,10 +71,10 @@ class Resnet(BackboneBase):
     def __init__(self, name: str,
                  train_backbone: bool,
                  return_interm_layers: bool,
-                 dilation: bool):
+                 dilation: bool, pretrained: bool = True):
         backbone = getattr(torchvision.models, name)(
             replace_stride_with_dilation=[False, False, dilation],
-            weights="IMAGENET1K_V1", norm_layer=FrozenBatchNorm2d)
+            weights="IMAGENET1K_V1" if pretrained else None, norm_layer=FrozenBatchNorm2d)
         num_channels = 512 if name in ('resnet18', 'resnet34') else 2048
         super().__init__(backbone, train_backbone, num_channels, return_interm_layers)
 

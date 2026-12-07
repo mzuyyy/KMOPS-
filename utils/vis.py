@@ -136,11 +136,11 @@ def visualize_with_gt(
     Draw prediction boxes, ground-truth (red) boxes and axes,
     then save a side-by-side image.
     """
-    pred_box3ds = to_tensor(pred_box3ds)
+    pred_box3ds = to_tensor(pred_box3ds).reshape(-1, 8, 3)
     pred_scores = to_tensor(pred_scores)
-    pred_ax3ds = to_tensor(pred_ax3ds)
-    gt_box3ds = to_tensor(gt_box3ds)
-    gt_ax3ds = to_tensor(gt_ax3ds)
+    pred_ax3ds = to_tensor(pred_ax3ds).reshape(-1, 4, 3)
+    gt_box3ds = to_tensor(gt_box3ds).reshape(-1, 8, 3)
+    gt_ax3ds = to_tensor(gt_ax3ds).reshape(-1, 4, 3)
 
     if normalize_image:
         img_l = norm_image(img_l)
@@ -164,8 +164,12 @@ def visualize_with_gt(
         for idx in idxs:
             box3d = box3ds[idx]
             ax3d = ax3ds[idx]
-            label = cls_ids[idx].item()
-            color = colors_rgb[label]
+            # Invalid fits are retained as zero-volume false positives, but
+            # cannot be projected to pixels at depth zero.
+            if not torch.isfinite(box3d).all() or (box3d[:, 2] <= 0).any():
+                continue
+            label = int(cls_ids[idx])
+            color = colors_rgb[int(label) % len(colors_rgb)]
 
             # project and draw 3D bbox on left/right
             b2d_l = project_3d_to_2d_batch(box3d, proj_mat_l).numpy()
@@ -241,9 +245,11 @@ def visualize(
         for idx in idxs:
             box3d = box3ds[idx]
             ax3d = ax3ds[idx]
-            label = cls_ids[idx].item()
+            if not torch.isfinite(box3d).all() or (box3d[:, 2] <= 0).any():
+                continue
+            label = int(cls_ids[idx])
             score = pred_scores[idx].item()
-            color = colors_rgb[label]
+            color = colors_rgb[int(label) % len(colors_rgb)]
 
             # project and draw 3D bbox on left/right
             b2d_l = project_3d_to_2d_batch(box3d, proj_mat_l).numpy()

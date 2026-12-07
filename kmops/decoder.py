@@ -320,6 +320,7 @@ class TransformerDecoder(nn.Module):
                 disp_head,
                 conf_head,
                 query_pose_head,
+                uncertainty_head=None,
                 memory_mask=None,
                 o2m_match=False,
                 attn_mask=None):
@@ -329,6 +330,8 @@ class TransformerDecoder(nn.Module):
         outs = {
             'o2o_logits': [], 'o2o_kpts': [], 'o2o_disp': [], 'o2o_conf': []
         }
+        if uncertainty_head is not None:
+            outs['o2o_log_sigma'] = []
 
         # Initial “detached” refs
         ref_mid_det = ref_mid.detach()
@@ -359,6 +362,13 @@ class TransformerDecoder(nn.Module):
             kpts_out = pose_head[i](output[:, :, 1:])
             disp_out = disp_head[i](output[:, :, 1:])
             conf_out = conf_head[i](output[:, :, 1:])
+            if i == self.num_layers - 1:
+                self.last_keypoint_features = output[:, :, 1:]
+            if uncertainty_head is not None:
+                min_c = -6.0 if getattr(self, 'use_aniso_diff_reg', False) else -7.0
+                max_c = 4.0 if getattr(self, 'use_aniso_diff_reg', False) else 0.0
+                outs['o2o_log_sigma'].append(
+                    uncertainty_head[i](output[:, :, 1:]).clamp(min_c, max_c))
 
             outs['o2o_logits'].append(cls_out)
             outs['o2o_conf'].append(conf_out)
@@ -382,13 +392,16 @@ class TransformerDecoder(nn.Module):
             ref_disp = inter_ref_disp
             ref_disp_det = ref_disp.detach()
 
-        return {
+        result = {
             'o2o_out_logits': outs['o2o_logits'],
             'o2o_out_kpts': outs['o2o_kpts'],
             'o2o_out_disp': outs['o2o_disp'],
             'o2o_out_conf': outs['o2o_conf'],
             'log_infos': log_infos
         }
+        if uncertainty_head is not None:
+            result['o2o_out_log_sigma'] = outs['o2o_log_sigma']
+        return result
 
 
 class DeformableTransformer(nn.Module):
@@ -409,7 +422,9 @@ class DeformableTransformer(nn.Module):
                  learnt_init_query=False,
                  eval_spatial_size=None,
                  eps=1e-2,
-                 aux_loss=True):
+                 aux_loss=True,
+                 uncertainty_enabled=False,
+                 use_aniso_diff_reg=False):
 
         super(DeformableTransformer, self).__init__()
         assert len(feat_channels) == num_levels  # only support this case
@@ -426,6 +441,8 @@ class DeformableTransformer(nn.Module):
         self.num_decoder_layers = num_decoder_layers
         self.eval_spatial_size = eval_spatial_size
         self.aux_loss = aux_loss
+        self.use_aniso_diff_reg = use_aniso_diff_reg
+        self.uncertainty_enabled = uncertainty_enabled or use_aniso_diff_reg
 
         # denoising training
         self.num_denoising = 50
@@ -449,6 +466,7 @@ class DeformableTransformer(nn.Module):
             hidden_dim=hidden_dim,
             decoder_layer=decoder_layer,
             num_layers=num_decoder_layers)
+        self.decoder.use_aniso_diff_reg = self.use_aniso_diff_reg
 
         # decoder embedding
         self.learnt_init_query = learnt_init_query
@@ -471,6 +489,12 @@ class DeformableTransformer(nn.Module):
             hidden_dim, hidden_dim, num_keypoints * 1, num_layers=3)
         self.enc_conf_head = MLP(
             hidden_dim, hidden_dim, num_keypoints * 1, num_layers=2)
+        if uncertainty_enabled:
+            # Adding this head must not change initialization of shared heads
+            # when the two ablation variants use the same seed.
+            with torch.random.fork_rng(devices=[]):
+                self.enc_uncertainty_head = nn.Linear(
+                    hidden_dim, num_keypoints * 3)
 
         # decoder head
         self.dec_score_head = nn.ModuleList([
@@ -489,6 +513,12 @@ class DeformableTransformer(nn.Module):
             MLP(hidden_dim, hidden_dim, 1, num_layers=2)
             for _ in range(num_decoder_layers)
         ])
+        if uncertainty_enabled:
+            with torch.random.fork_rng(devices=[]):
+                self.dec_uncertainty_head = nn.ModuleList([
+                    nn.Linear(hidden_dim, 3)
+                    for _ in range(num_decoder_layers)
+                ])
 
         # init encoder output anchors and valid_mask
         if self.eval_spatial_size:
@@ -510,6 +540,13 @@ class DeformableTransformer(nn.Module):
         init.constant_(self.enc_pose_head.layers[-1].bias, 0)
         init.constant_(self.enc_disp_head.layers[-1].weight, 0)
         init.constant_(self.enc_disp_head.layers[-1].bias, 0)
+        if self.uncertainty_enabled:
+            init_bias = -2.0 if getattr(self, 'use_aniso_diff_reg', False) else math.log(0.05)
+            init.constant_(self.enc_uncertainty_head.weight, 0)
+            init.constant_(self.enc_uncertainty_head.bias, init_bias)
+            for head in self.dec_uncertainty_head:
+                init.constant_(head.weight, 0)
+                init.constant_(head.bias, init_bias)
 
         for cls_, conf_, reg1_, reg2_ in zip(
                 self.dec_score_head, self.dec_conf_head,
@@ -645,14 +682,21 @@ class DeformableTransformer(nn.Module):
         target = torch.cat(
             [tgt_global, tgt_pose + target.unsqueeze(-2)], dim=2)
 
-        return target, topk_logits, topk_kpts, topk_disp, topk_conf
+        if self.uncertainty_enabled:
+            topk_log_sigma = gather(self.enc_uncertainty_head(enc_mem))
+            topk_log_sigma = rearrange(
+                topk_log_sigma, 'b q (nk c) -> b q nk c', c=3)
+        else:
+            topk_log_sigma = None
+
+        return target, topk_logits, topk_kpts, topk_disp, topk_conf, topk_log_sigma
 
     def forward(self, feats, masks):
         # input projection and embedding
         memory, padding_mask, spatial_shapes, _ \
             = self._get_encoder_input(feats, masks)
 
-        target, topk_logits, topk_kpts, topk_disp, topk_conf \
+        target, topk_logits, topk_kpts, topk_disp, topk_conf, topk_log_sigma \
             = self._get_decoder_input(memory, spatial_shapes)
 
         # decoder
@@ -667,12 +711,17 @@ class DeformableTransformer(nn.Module):
             self.dec_disp_head,
             self.dec_conf_head,
             self.query_pose_head,
+            uncertainty_head=(self.dec_uncertainty_head
+                              if self.uncertainty_enabled else None),
             memory_mask=padding_mask)
 
         result["o2o_out_logits"] = torch.stack(result["o2o_out_logits"], dim=0)
         result["o2o_out_kpts"] = torch.stack(result["o2o_out_kpts"], dim=0)
         result["o2o_out_disp"] = torch.stack(result["o2o_out_disp"], dim=0)
         result["o2o_out_conf"] = torch.stack(result["o2o_out_conf"], dim=0)
+        if self.uncertainty_enabled:
+            result["o2o_out_log_sigma"] = torch.stack(
+                result["o2o_out_log_sigma"], dim=0)
 
         out = self._make_pred(
             result["o2o_out_logits"][-1],
@@ -680,11 +729,17 @@ class DeformableTransformer(nn.Module):
             result["o2o_out_disp"][-1],
             result["o2o_out_conf"][-1],
         )
+        if self.uncertainty_enabled:
+            out['pred_log_sigma'] = result['o2o_out_log_sigma'][-1]
 
         if self.aux_loss:
             out['enc_outputs'] = self._make_pred(
                 topk_logits, topk_kpts, topk_disp, topk_conf
             )
+            if self.uncertainty_enabled:
+                min_c = -6.0 if getattr(self, 'use_aniso_diff_reg', False) else -7.0
+                max_c = 4.0 if getattr(self, 'use_aniso_diff_reg', False) else 0.0
+                out['enc_outputs']['pred_log_sigma'] = topk_log_sigma.clamp(min_c, max_c)
 
             out['aux_outputs'] = self._set_aux_output(
                 result["o2o_out_logits"][:-1],
@@ -692,9 +747,17 @@ class DeformableTransformer(nn.Module):
                 result["o2o_out_disp"][:-1],
                 result["o2o_out_conf"][:-1],
             )
+            if self.uncertainty_enabled:
+                for aux, log_sigma in zip(
+                        out['aux_outputs'], result['o2o_out_log_sigma'][:-1]):
+                    aux['pred_log_sigma'] = log_sigma
 
         # Log deformable sampling points information for visualization
-        out.update({"log_infos": result['log_infos'][-1]})
+        self.last_keypoint_features = getattr(self.decoder, 'last_keypoint_features', None)
+        out.update({
+            "log_infos": result['log_infos'][-1],
+            "last_keypoint_features": self.last_keypoint_features
+        })
         return out
 
     def _make_pred(self, logits, kpts, disp, conf):

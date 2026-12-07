@@ -28,16 +28,31 @@ def to_numpy(x):
     return x
 
 
+def float32_tree(value):
+    if isinstance(value, torch.Tensor):
+        return value.float() if value.is_floating_point() and value.dtype != torch.float64 else value
+    if isinstance(value, dict):
+        return {key: float32_tree(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [float32_tree(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(float32_tree(item) for item in value)
+    return value
+
+
 class NestedTensor(object):
     def __init__(self, image_l, image_r, mask):
         self.image_l = image_l
         self.image_r = image_r
         self.mask = mask
 
-    def to(self, device):
-        cast_image_l = self.image_l.to(device)
-        cast_image_r = self.image_r.to(device)
-        cast_mask = self.mask.to(device)
+    def pin_memory(self):
+        return NestedTensor(self.image_l.pin_memory(), self.image_r.pin_memory(), self.mask.pin_memory())
+
+    def to(self, device, non_blocking=True):
+        cast_image_l = self.image_l.to(device, non_blocking=non_blocking)
+        cast_image_r = self.image_r.to(device, non_blocking=non_blocking)
+        cast_mask = self.mask.to(device, non_blocking=non_blocking)
         return NestedTensor(cast_image_l, cast_image_r, cast_mask)
 
     def unsqueeze(self, dim):
@@ -301,11 +316,20 @@ def get_min_vol_ellipse(
         radii:     (B, 2) or (2,)
         rotations: (B, 2, 2) or (2, 2)
     """
-    P = P_batch
+    P = P_batch.to(torch.float64)
     if P.dim() == 2:
         P = P.unsqueeze(0)
     B, N, d = P.shape
     assert d == 2, "Input must be (B,N,2) or (N,2)"
+    if N == 0 or not torch.isfinite(P).all():
+        raise ValueError('Ellipse points must be nonempty and finite')
+    # Centring and scaling avoids cancellation for very small projected boxes.
+    # Regularisation also handles collinear/coincident corners without a
+    # singular inverse killing a DataLoader worker.
+    origin = P.mean(dim=1, keepdim=True)
+    scale = (P - origin).abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-6)
+    P = (P - origin) / scale
+    regularizer = torch.eye(d + 1, dtype=P.dtype, device=P.device) * 1e-12
 
     ones = P.new_ones((B, 1, N))
     Q = torch.cat((P.permute(0, 2, 1), ones), dim=1)  # (B,3,N)
@@ -315,7 +339,7 @@ def get_min_vol_ellipse(
 
     for _ in range(max_iters):
         V = torch.bmm(Q, (Q * u.unsqueeze(1)).transpose(1, 2))
-        V_inv = torch.linalg.inv(V)
+        V_inv = torch.linalg.inv(V + regularizer)
 
         end = torch.bmm(V_inv, Q)
         M = torch.sum(Q * end, dim=1)
@@ -323,7 +347,7 @@ def get_min_vol_ellipse(
         max_M, j = M.max(dim=1)
 
         # Step size per batch
-        step = (max_M - d - 1.0) / ((d + 1) * (max_M - 1.0))
+        step = (max_M - d - 1.0) / ((d + 1) * (max_M - 1.0)).clamp_min(1e-12)
         step = step.clamp(min=0.0)
 
         # Update u
@@ -343,12 +367,12 @@ def get_min_vol_ellipse(
     weighted = u.unsqueeze(2) * P
     S = torch.bmm(P.permute(0, 2, 1), weighted)
     ccT = centers.unsqueeze(2) @ centers.unsqueeze(1)
-    A = torch.linalg.inv(S - ccT) / float(d)
-
-    # Eigen‐decomposition A = Q diag(w) Q^T
-    w, Qe = torch.linalg.eigh(A)
-    radii = 1.0 / torch.sqrt(w)
-    rotations = Qe
+    covariance = S - ccT
+    w, Qe = torch.linalg.eigh(covariance)
+    radii = torch.sqrt(float(d) * w.flip(-1).clamp_min(1e-12)) * scale.squeeze(1)
+    rotations = Qe.flip(-1)
+    centers = centers * scale.squeeze(1) + origin.squeeze(1)
+    centers, radii, rotations = (value.to(P_batch.dtype) for value in (centers, radii, rotations))
 
     if P_batch.dim() == 2:
         return centers[0], radii[0], rotations[0]

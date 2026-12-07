@@ -89,15 +89,22 @@ def collate_fn(batch_list):
     return pad_and_resize_tensors(image_list, target_list)
 
 
-def build_dataset(cfg, image_set):
+def build_dataset(cfg, image_set, indices=None):
     assert image_set in ["train", "val"], \
         f"Invalid image_set: {image_set}. Must be train or val."
     dataset = BaseDataset(cfg, image_set)
+    if indices is not None:
+        dataset = torch.utils.data.Subset(dataset, indices)
+    worker_options = {}
+    if cfg.num_workers > 0:
+        worker_options['persistent_workers'] = cfg.get('persistent_workers', False)
+        worker_options['prefetch_factor'] = cfg.get('prefetch_factor', 2)
     return torch.utils.data.DataLoader(
             dataset,
             batch_size=cfg.batch_size,
             shuffle=(image_set == "train"),
             num_workers=cfg.num_workers,
             pin_memory=True,
-            collate_fn=collate_fn
+            collate_fn=collate_fn,
+            **worker_options
         )
